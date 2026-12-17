@@ -169,12 +169,19 @@ For every pull request targeting `main`, the workflow runs:
   `npm audit` below).
 - **Type drift:** if `contracts/common/src/lib.rs` changes, require a changed
   frontend TypeScript file in the same pull request.
+- **Secret scan:** [Gitleaks](.gitleaks.toml) scans commits introduced by pull
+  requests and pushes to `main`, failing the build if a secret (including a
+  Stellar secret seed) is detected and uploading SARIF results to the Security
+  tab on repository branches.
+- **CodeQL:** [`.github/workflows/codeql.yml`](.github/workflows/codeql.yml)
+  runs static analysis for `javascript-typescript` and `rust` on pull requests,
+  pushes to `main`, and a weekly schedule.
 
 Dependabot (see [`.github/dependabot.yml`](.github/dependabot.yml)) opens
 weekly update pull requests for `frontend/`, `backend/`, the contracts Cargo
-workspace, and the GitHub Actions workflows themselves; minor/patch updates
-within each ecosystem are grouped into a single pull request rather than one
-per dependency. `npm audit --audit-level=high` currently reports pre-existing
+workspace, the GitHub Actions workflows, and `anchor/docker-compose.yaml`;
+minor/patch updates within each ecosystem are grouped into a single pull request
+rather than one per dependency. `npm audit --audit-level=high` currently reports pre-existing
 high/critical findings in both `frontend/` and `backend/`'s dependency trees
 (transitive dependencies, not anything this repository's own code depends on
 directly); that is why CI uses the diff-based Dependency Review Action above

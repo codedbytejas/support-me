@@ -111,9 +111,10 @@ required environment variables, and curl walkthroughs.
 ## Dependency Updates
 
 [Dependabot](.github/dependabot.yml) opens automated pull requests on a weekly
-schedule for four ecosystems: npm in `frontend/`, npm in `backend/`, the root
-Cargo workspace (`contracts/`), and the GitHub Actions used in
-`.github/workflows/`. Expect roughly one pull request per ecosystem per week
+schedule for five ecosystems: npm in `frontend/`, npm in `backend/`, the root
+Cargo workspace (`contracts/`), the GitHub Actions used in
+`.github/workflows/`, and the local test anchor Docker Compose images in
+`anchor/docker-compose.yaml`. Expect roughly one pull request per ecosystem per week
 under normal circumstances, since minor and patch updates within each
 ecosystem are grouped into a single pull request rather than opened one at a
 time; a major version bump still opens its own pull request. Review and merge
