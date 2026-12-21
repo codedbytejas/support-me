@@ -11,8 +11,9 @@
 //! High-risk administrative actions (repointing the donation contract,
 //! rotating admins, modifying threshold) require multi-signature approval and
 //! timelock delay before execution. Only `SetDonationContract`, `AddAdmin`,
-//! `RemoveAdmin`, `SetThreshold` and `RevokeUsername` apply to the registry.
-//! Other actions are rejected with [`RegistryError::UnsupportedAction`].
+//! `RemoveAdmin`, `SetThreshold`, `RevokeUsername` and `SetTimelockDelay`
+//! apply to the registry. Other actions are rejected with
+//! [`RegistryError::UnsupportedAction`].
 //!
 //! Initialization happens atomically at deploy time through `__constructor`;
 //! there is no separate public initializer that could be front-run.
@@ -27,10 +28,11 @@
 use common::{
     extend_instance_ttl, extend_persistent_ttl, extend_proposal_ttl, validate_admin_set,
     AdminAction, AdminProposal, CreatorProfile, ADMIN_PROPOSAL_TTL_SECONDS,
+    MAX_TIMELOCK_DELAY_SECONDS,
 };
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, symbol_short, Address, Env, String,
-    Symbol, Vec,
+    Symbol, TryFromVal, Val, Vec,
 };
 
 const ADMIN_KEY: Symbol = symbol_short!("admin");
@@ -41,6 +43,10 @@ const PROPOSAL_COUNTER_KEY: Symbol = symbol_short!("prop_ctr");
 const PROPOSAL_KEY: Symbol = symbol_short!("proposal");
 const APPROVAL_KEY: Symbol = symbol_short!("approval");
 const CANCEL_KEY: Symbol = symbol_short!("cancel");
+/// Persistent membership epoch per admin address. Incremented every time an
+/// admin is added; votes store the epoch they were cast in so votes from a
+/// previous membership do not revive if the admin is re-added.
+const ADMIN_EPOCH_KEY: Symbol = symbol_short!("adm_ep");
 const DONATION_KEY: Symbol = symbol_short!("don_ctr");
 const GOAL_KEY: Symbol = symbol_short!("goal");
 const USERNAME_KEY: Symbol = symbol_short!("uname");
@@ -152,6 +158,14 @@ pub struct DonationContractChangedEvent {
     pub new_donation_contract: Address,
 }
 
+/// Emitted when the timelock delay applied to future admin proposals changes.
+#[contractevent(topics = ["timelock_chg"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TimelockChangedEvent {
+    pub old_delay: u64,
+    pub new_delay: u64,
+}
+
 #[contractevent(topics = ["goal_upd"])]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GoalUpdatedEvent {
@@ -209,6 +223,9 @@ pub enum RegistryError {
     CreatorNotRegistered = 27,
     UsernameChangeLimit = 28,
     UsernameMismatch = 29,
+    /// `SetTimelockDelay` exceeds the proposal lifetime, which would make
+    /// every proposal expire before its ETA.
+    InvalidTimelockDelay = 30,
 }
 
 #[contract]
@@ -225,6 +242,9 @@ impl CreatorRegistryContract {
         donation_contract: Address,
     ) {
         validate_admin_set(&admins, threshold);
+        if timelock_delay > MAX_TIMELOCK_DELAY_SECONDS {
+            soroban_sdk::panic_with_error!(&env, RegistryError::InvalidTimelockDelay);
+        }
         let primary_admin = admins.get(0).unwrap();
         env.storage().instance().set(&ADMIN_KEY, &primary_admin);
         env.storage().instance().set(&ADMINS_KEY, &admins);
@@ -253,10 +273,55 @@ impl CreatorRegistryContract {
         Self::contains_address(&admins, &address)
     }
 
+    /// Returns the current membership epoch for `admin` (0 for admins that
+    /// have been in the set since deployment and never re-added).
+    fn admin_epoch(env: &Env, admin: &Address) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&(ADMIN_EPOCH_KEY, admin.clone()))
+            .unwrap_or(0)
+    }
+
+    /// Starts a new membership epoch for an admin added to the set, so any
+    /// vote cast during an earlier membership is stale.
+    fn bump_admin_epoch(env: &Env, admin: &Address) {
+        let next = Self::admin_epoch(env, admin)
+            .checked_add(1)
+            .expect("admin epoch overflow");
+        let key = (ADMIN_EPOCH_KEY, admin.clone());
+        env.storage().persistent().set(&key, &next);
+        extend_persistent_ttl(env, &key);
+    }
+
+    /// Returns whether `admin` has cast a vote in its current membership
+    /// epoch. Votes from a previous membership (before removal and re-add) do
+    /// not count. Legacy votes stored as `bool` belong to epoch 0.
+    fn has_current_vote(env: &Env, key: Symbol, proposal_id: u64, admin: &Address) -> bool {
+        let stored: Option<Val> =
+            env.storage()
+                .persistent()
+                .get(&(key, proposal_id, admin.clone()));
+        let vote_epoch: Option<u32> = match stored {
+            Some(val) => {
+                if let Ok(epoch) = u32::try_from_val(env, &val) {
+                    Some(epoch)
+                } else if let Ok(true) = bool::try_from_val(env, &val) {
+                    Some(0)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        vote_epoch == Some(Self::admin_epoch(env, admin))
+    }
+
     /// Recounts `key` votes for `proposal_id` against the *current* admin set
     /// (`ADMINS_KEY`), so approvals (or cancellation requests) cast by an
     /// admin who has since been removed no longer count toward the threshold.
-    /// Used at execution instead of trusting the cached `approvals_count`.
+    /// Votes only count if cast in the admin's current membership epoch, so
+    /// removing and re-adding an admin does not revive their old votes. Used
+    /// at execution instead of trusting the cached `approvals_count`.
     fn count_current_admin_votes(env: &Env, key: Symbol, proposal_id: u64) -> u32 {
         let admins: Vec<Address> = env
             .storage()
@@ -266,12 +331,7 @@ impl CreatorRegistryContract {
         let mut votes: u32 = 0;
         for i in 0..admins.len() {
             let admin = admins.get(i).unwrap();
-            let voted: bool = env
-                .storage()
-                .persistent()
-                .get(&(key.clone(), proposal_id, admin))
-                .unwrap_or(false);
-            if voted {
+            if Self::has_current_vote(env, key.clone(), proposal_id, &admin) {
                 votes = votes.checked_add(1).expect("vote count overflow");
             }
         }
@@ -331,9 +391,10 @@ impl CreatorRegistryContract {
             .persistent()
             .set(&(PROPOSAL_KEY, prop_id), &proposal);
         extend_proposal_ttl(&env, &(PROPOSAL_KEY, prop_id), timelock);
+        let proposer_epoch = Self::admin_epoch(&env, &proposer);
         env.storage()
             .persistent()
-            .set(&(APPROVAL_KEY, prop_id, proposer.clone()), &true);
+            .set(&(APPROVAL_KEY, prop_id, proposer.clone()), &proposer_epoch);
         extend_proposal_ttl(&env, &(APPROVAL_KEY, prop_id, proposer.clone()), timelock);
         let next_prop_id = match prop_id.checked_add(1) {
             Some(id) => id,
@@ -379,11 +440,7 @@ impl CreatorRegistryContract {
             soroban_sdk::panic_with_error!(&env, RegistryError::ProposalExpired);
         }
 
-        let has_approved: bool = env
-            .storage()
-            .persistent()
-            .get(&(APPROVAL_KEY, proposal_id, admin.clone()))
-            .unwrap_or(false);
+        let has_approved = Self::has_current_vote(&env, APPROVAL_KEY, proposal_id, &admin);
         if has_approved {
             soroban_sdk::panic_with_error!(&env, RegistryError::AlreadyApproved);
         }
@@ -393,9 +450,10 @@ impl CreatorRegistryContract {
             .instance()
             .get(&TIMELOCK_DELAY_KEY)
             .unwrap_or(0);
+        let admin_epoch = Self::admin_epoch(&env, &admin);
         env.storage()
             .persistent()
-            .set(&(APPROVAL_KEY, proposal_id, admin.clone()), &true);
+            .set(&(APPROVAL_KEY, proposal_id, admin.clone()), &admin_epoch);
         extend_proposal_ttl(&env, &(APPROVAL_KEY, proposal_id, admin.clone()), timelock);
         proposal.approvals_count = match proposal.approvals_count.checked_add(1) {
             Some(c) => c,
@@ -432,16 +490,18 @@ impl CreatorRegistryContract {
         assert!(!proposal.cancelled, "proposal already cancelled");
         extend_instance_ttl(&env);
 
-        if caller != proposal.proposer {
+        if caller == proposal.proposer {
+            // A removed admin must not be able to cancel a proposal they
+            // created during a previous membership (#647).
+            if !Self::is_admin(env.clone(), caller.clone()) {
+                soroban_sdk::panic_with_error!(&env, RegistryError::Unauthorized);
+            }
+        } else {
             assert!(
                 Self::is_admin(env.clone(), caller.clone()),
                 "only the proposer or an admin can cancel a proposal"
             );
-            let already_requested: bool = env
-                .storage()
-                .persistent()
-                .get(&(CANCEL_KEY, proposal_id, caller.clone()))
-                .unwrap_or(false);
+            let already_requested = Self::has_current_vote(&env, CANCEL_KEY, proposal_id, &caller);
             assert!(
                 !already_requested,
                 "admin has already requested cancellation"
@@ -451,9 +511,10 @@ impl CreatorRegistryContract {
                 .instance()
                 .get(&TIMELOCK_DELAY_KEY)
                 .unwrap_or(0);
+            let caller_epoch = Self::admin_epoch(&env, &caller);
             env.storage()
                 .persistent()
-                .set(&(CANCEL_KEY, proposal_id, caller.clone()), &true);
+                .set(&(CANCEL_KEY, proposal_id, caller.clone()), &caller_epoch);
             extend_proposal_ttl(&env, &(CANCEL_KEY, proposal_id, caller.clone()), timelock);
 
             let requests = Self::count_current_admin_votes(&env, CANCEL_KEY, proposal_id);
@@ -551,6 +612,9 @@ impl CreatorRegistryContract {
                 }
                 admins.push_back(new_admin.clone());
                 env.storage().instance().set(&ADMINS_KEY, &admins);
+                // New membership epoch: votes from any earlier membership of
+                // this address no longer count.
+                Self::bump_admin_epoch(&env, &new_admin);
                 AdminAddedEvent {
                     admin: new_admin,
                     total_admins: admins.len(),
@@ -600,6 +664,24 @@ impl CreatorRegistryContract {
                 ThresholdChangedEvent {
                     old_threshold: old,
                     new_threshold,
+                }
+                .publish(&env);
+            }
+            AdminAction::SetTimelockDelay(new_delay) => {
+                if new_delay > MAX_TIMELOCK_DELAY_SECONDS {
+                    soroban_sdk::panic_with_error!(&env, RegistryError::InvalidTimelockDelay);
+                }
+                let old_delay: u64 = env
+                    .storage()
+                    .instance()
+                    .get(&TIMELOCK_DELAY_KEY)
+                    .unwrap_or(0);
+                env.storage()
+                    .instance()
+                    .set(&TIMELOCK_DELAY_KEY, &new_delay);
+                TimelockChangedEvent {
+                    old_delay,
+                    new_delay,
                 }
                 .publish(&env);
             }
@@ -938,6 +1020,11 @@ impl CreatorRegistryContract {
             AdminAction::RevokeUsername(creator, username) => {
                 Self::profile_for_revocation(env, creator, username);
             }
+            AdminAction::SetTimelockDelay(delay) => {
+                if *delay > MAX_TIMELOCK_DELAY_SECONDS {
+                    soroban_sdk::panic_with_error!(env, RegistryError::InvalidTimelockDelay);
+                }
+            }
             // Nothing in current state makes a new donation contract address
             // invalid; unsupported actions were already rejected.
             AdminAction::SetDonationContract(_)
@@ -960,7 +1047,8 @@ impl CreatorRegistryContract {
             | AdminAction::RevokeUsername(_, _)
             | AdminAction::AddAdmin(_)
             | AdminAction::RemoveAdmin(_)
-            | AdminAction::SetThreshold(_) => true,
+            | AdminAction::SetThreshold(_)
+            | AdminAction::SetTimelockDelay(_) => true,
             AdminAction::SetExecutor(_)
             | AdminAction::Pause
             | AdminAction::Unpause
@@ -1321,12 +1409,14 @@ mod tests {
         env.ledger().with_mut(|li| li.timestamp = 60);
 
         client.execute_admin_action(&admin1, &prop_id);
+        // `Events::all` only exposes events from the last contract invocation,
+        // so assert before the `get_proposal` read refreshes that buffer.
+        assert_eq!(reg_events_by_topic(&env, "donation_chg"), 1);
 
         let prop_after = client.get_proposal(&prop_id).unwrap();
         assert!(prop_after.executed);
 
         // The new donation contract is now the only authorized recorder.
-        assert_eq!(reg_events_by_topic(&env, "donation_chg"), 1);
         client.record_donation(&new_donation, &Address::generate(&env), &10);
     }
 
@@ -2002,6 +2092,83 @@ mod tests {
         client.approve_admin_action(&admin2, &prop0);
         client.execute_admin_action(&admin1, &prop0);
         assert!(client.get_proposal(&prop0).unwrap().executed);
+    }
+
+    #[test]
+    fn test_readded_admin_approval_does_not_revive_old_vote() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, admins) = deploy_with_admins(&env, 3, 2);
+        let admin1 = admins.get(0).unwrap();
+        let admin2 = admins.get(1).unwrap();
+        let admin3 = admins.get(2).unwrap();
+
+        // prop0 has approvals from admin1 (proposer) and admin3.
+        let prop0 = client.propose_admin_action(
+            &admin1,
+            &AdminAction::SetDonationContract(Address::generate(&env)),
+        );
+        client.approve_admin_action(&admin3, &prop0);
+
+        // Remove admin3.
+        let remove =
+            client.propose_admin_action(&admin1, &AdminAction::RemoveAdmin(admin3.clone()));
+        client.approve_admin_action(&admin2, &remove);
+        client.execute_admin_action(&admin1, &remove);
+        assert!(!client.is_admin(&admin3));
+
+        // Re-add admin3.
+        let readd = client.propose_admin_action(&admin1, &AdminAction::AddAdmin(admin3.clone()));
+        client.approve_admin_action(&admin2, &readd);
+        client.execute_admin_action(&admin1, &readd);
+        assert!(client.is_admin(&admin3));
+
+        // admin3's old approval no longer counts, so prop0 has only one vote.
+        assert_eq!(
+            client.try_execute_admin_action(&admin1, &prop0),
+            Err(Ok(RegistryError::Unauthorized.into()))
+        );
+
+        // A fresh approval from admin3 reaches the threshold.
+        client.approve_admin_action(&admin3, &prop0);
+        client.execute_admin_action(&admin1, &prop0);
+        assert!(client.get_proposal(&prop0).unwrap().executed);
+    }
+
+    #[test]
+    fn test_readded_admin_cancel_request_does_not_revive_old_vote() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, admins) = deploy_with_admins(&env, 3, 2);
+        let admin1 = admins.get(0).unwrap();
+        let admin2 = admins.get(1).unwrap();
+        let admin3 = admins.get(2).unwrap();
+
+        let prop = client.propose_admin_action(
+            &admin1,
+            &AdminAction::SetDonationContract(Address::generate(&env)),
+        );
+
+        // admin3 requests cancellation (1 < threshold 2).
+        client.cancel_admin_action(&admin3, &prop);
+        assert!(!client.get_proposal(&prop).unwrap().cancelled);
+
+        // Remove and re-add admin3.
+        let remove =
+            client.propose_admin_action(&admin1, &AdminAction::RemoveAdmin(admin3.clone()));
+        client.approve_admin_action(&admin2, &remove);
+        client.execute_admin_action(&admin1, &remove);
+        let readd = client.propose_admin_action(&admin1, &AdminAction::AddAdmin(admin3.clone()));
+        client.approve_admin_action(&admin2, &readd);
+        client.execute_admin_action(&admin1, &readd);
+
+        // admin2's request plus admin3's stale request must not reach the threshold.
+        client.cancel_admin_action(&admin2, &prop);
+        assert!(!client.get_proposal(&prop).unwrap().cancelled);
+
+        // A fresh request from admin3 reaches the threshold.
+        client.cancel_admin_action(&admin3, &prop);
+        assert!(client.get_proposal(&prop).unwrap().cancelled);
     }
 
     #[test]
