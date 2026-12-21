@@ -54,6 +54,7 @@ class NetworkResetDetector {
   private state: NetworkResetState = { ...INITIAL_STATE };
   private pauseCallbacks: PauseCallback[] = [];
   private checking = false;
+  private lastWrittenCheckpoint: number | null = null;
 
   /** Registers a callback fired once when a reset is first detected. */
   onPause(callback: PauseCallback): void {
@@ -69,18 +70,28 @@ class NetworkResetDetector {
    * (including from an earlier pass). Safe to call from several pollers: an
    * in-flight check short-circuits concurrent callers, and RPC failure is
    * inconclusive rather than evidence of a reset.
+   *
+   * @param knownLatestLedger - If the caller already has the latest ledger
+   *   sequence (e.g. from an event-poll RPC call), pass it here to skip the
+   *   dedicated `getLatestLedger` RPC call (#491).
    */
-  async check(): Promise<boolean> {
+  async check(knownLatestLedger?: number): Promise<boolean> {
     if (this.state.status === "reset_detected") return true;
     if (this.checking) return false;
     this.checking = true;
 
     try {
-      const { sequence } = await callSorobanRpc<{ sequence: number }>(
-        "getLatestLedger",
-        {},
-        { retries: 1 }
-      );
+      let sequence: number;
+      if (knownLatestLedger !== undefined) {
+        sequence = knownLatestLedger;
+      } else {
+        const result = await callSorobanRpc<{ sequence: number }>(
+          "getLatestLedger",
+          {},
+          { retries: 1 }
+        );
+        sequence = result.sequence;
+      }
 
       const stored = await this.readCheckpoint();
       if (stored != null && sequence < stored) {
@@ -113,7 +124,13 @@ class NetworkResetDetector {
       }
 
       // Healthy: advance the checkpoint so the next backwards jump is caught.
-      await this.writeCheckpoint(Math.max(stored ?? 0, sequence));
+      // Skip the DB write when the value hasn't changed to avoid steady-state
+      // writes on every poll (#491).
+      const next = Math.max(stored ?? 0, sequence);
+      if (next !== this.lastWrittenCheckpoint) {
+        await this.writeCheckpoint(next);
+        this.lastWrittenCheckpoint = next;
+      }
       this.state = {
         ...this.state,
         status: "ok",
@@ -184,6 +201,7 @@ class NetworkResetDetector {
       where: { key: LAST_SEEN_LEDGER_KEY },
     });
     this.state = { ...INITIAL_STATE };
+    this.lastWrittenCheckpoint = null;
     log("info", "Network reset state cleared after resync");
   }
 
@@ -192,6 +210,7 @@ class NetworkResetDetector {
     this.state = { ...INITIAL_STATE };
     this.pauseCallbacks = [];
     this.checking = false;
+    this.lastWrittenCheckpoint = null;
   }
 }
 
