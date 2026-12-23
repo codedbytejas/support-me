@@ -1,6 +1,5 @@
 // Locale constants shared by server and client code. Kept free of
-// 'use client' (unlike lib/i18n.ts) so server components such as
-// app/[username]/page.tsx can read the locale cookie on the request.
+// 'use client' (unlike lib/i18n.ts) so they stay importable from any module.
 
 export const SUPPORTED_LOCALES = ['en', 'es'] as const;
 export type Locale = (typeof SUPPORTED_LOCALES)[number];

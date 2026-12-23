@@ -7,7 +7,7 @@ If you add a script here, add a row to this table in the same change.
 
 | Script | What it checks | Run locally |
 | --- | --- | --- |
-| `check-env-example-drift.js` | `frontend/.env.example` and `backend/.env.example` agree on the Soroban contract IDs they share, despite using differently-named variables. | `node scripts/check-env-example-drift.js` |
+| `check-env-example-drift.js` | `frontend/.env.example` and `backend/.env.example` agree on the Soroban contract IDs they share, despite using differently-named variables, and every env var read under `backend/src` is documented in `backend/docs/CONFIGURATION.md` and listed in `backend/.env.example`. | `node scripts/check-env-example-drift.js` |
 | `check-contract-types.mjs` | The contract type-drift check: contract event structs against `docs/architecture/contract-events.md`, the backend event listener and `eventBus` interface, the frontend SSE payload types, and the shared `contracttype` mirrors in `contracts/common`. This is the authoritative event check. | `node scripts/check-contract-types.mjs` |
 | `check-ci-toolchain-versions.js` | Every workflow `toolchain:` input matches the `channel` in `rust-toolchain.toml`, and every stellar-cli `version:` input matches the tag in its pinned action comment. | `node scripts/check-ci-toolchain-versions.js` |
 | `check-contract-error-drift.mjs` | Contract error enums match `frontend/lib/contract.ts`. | `node scripts/check-contract-error-drift.mjs` |

@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, waitFor, act } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import CreatorProfileClient from '@/app/[username]/CreatorProfileClient';
+import type { CreatorSummary } from '@/app/[username]/creator-summary';
 import { useAuth } from '@/context/AuthContext';
 import { connectWallet, isWalletOnTestnet } from '@/lib/wallet';
 
@@ -12,12 +13,18 @@ import { connectWallet, isWalletOnTestnet } from '@/lib/wallet';
 // render has to be wrapped in `act` (and awaited) for React to actually
 // flush past the suspended commit once the (already-resolved) promise
 // settles — otherwise React Testing Library never sees the real content.
-async function renderProfile(username: string, initialLocale?: 'en' | 'es') {
+async function renderProfile(
+  username: string,
+  options: { initialCreator?: CreatorSummary } = {}
+) {
   let result!: ReturnType<typeof render>;
   await act(async () => {
     result = render(
       <Suspense fallback={null}>
-        <CreatorProfileClient params={Promise.resolve({ username })} initialLocale={initialLocale} />
+        <CreatorProfileClient
+          params={Promise.resolve({ username })}
+          initialCreator={options.initialCreator}
+        />
       </Suspense>
     );
   });
@@ -166,6 +173,7 @@ const baseCreator = {
   acceptsUsdc: true,
   acceptsUsdt: false,
   donationGoal: null,
+  updatedAt: '2026-05-01T12:00:00.000Z',
 };
 
 const goal = (overrides: Partial<Record<string, unknown>> = {}) => ({
@@ -232,7 +240,7 @@ describe('CreatorProfileClient', () => {
     const open = vi.spyOn(window, 'open').mockReturnValue(shareWindow as unknown as Window);
     try {
       mockFetchSequence({ '/api/creators/alice': baseCreator, '/api/goals/alice': { items: [] } });
-      await renderProfile('alice', 'en');
+      await renderProfile('alice');
       await user.click(await screen.findByRole('button', { name: 'Share on X/Twitter' }));
 
       expect(open).toHaveBeenCalledWith('about:blank', '_blank');
@@ -252,7 +260,7 @@ describe('CreatorProfileClient', () => {
     const open = vi.spyOn(window, 'open').mockReturnValue(null);
     try {
       mockFetchSequence({ '/api/creators/alice': baseCreator, '/api/goals/alice': { items: [] } });
-      await renderProfile('alice', 'en');
+      await renderProfile('alice');
       await user.click(await screen.findByRole('button', { name: 'Share on X/Twitter' }));
 
       expect(clipboard).toHaveBeenCalledWith(
@@ -719,16 +727,32 @@ describe('CreatorProfileClient', () => {
         expect(document.documentElement.lang).toBe('en');
       });
 
-      it('renders the server-provided cookie locale on the first render', async () => {
+      it('restores the stored Spanish locale after hydration', async () => {
         fakeLocalStorage.setItem('supportme-locale', 'es');
         mockFetchSequence({
           '/api/creators/alice': baseCreator,
           '/api/goals/alice': { items: [] },
         });
 
-        const { container } = await renderProfile('alice', 'es');
+        const { container } = await renderProfile('alice');
 
-        expect(container.querySelector('[lang]')).toHaveAttribute('lang', 'es');
+        await waitFor(() => expect(container.querySelector('[lang]')).toHaveAttribute('lang', 'es'));
+        expect(document.documentElement.lang).toBe('es');
+        await waitFor(() =>
+          expect(screen.getByRole('button', { name: /conectar billetera/i })).toBeInTheDocument()
+        );
+      });
+
+      it('falls back to the cookie locale when localStorage has no preference', async () => {
+        document.cookie = 'supportme_locale=es; path=/';
+        mockFetchSequence({
+          '/api/creators/alice': baseCreator,
+          '/api/goals/alice': { items: [] },
+        });
+
+        const { container } = await renderProfile('alice');
+
+        await waitFor(() => expect(container.querySelector('[lang]')).toHaveAttribute('lang', 'es'));
         await waitFor(() =>
           expect(screen.getByRole('button', { name: /conectar billetera/i })).toBeInTheDocument()
         );
@@ -747,6 +771,57 @@ describe('CreatorProfileClient', () => {
           /this profile and the donation form/i
         );
       });
+    });
+  });
+
+  describe('server-provided initial creator (#701)', () => {
+    it('renders the profile name and bio immediately without a skeleton or creator refetch', async () => {
+      const fetchMock = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(
+        () => new Promise<Response>(() => {})
+      );
+      vi.stubGlobal('fetch', fetchMock);
+
+      const { container } = await renderProfile('alice', {
+        initialCreator: {
+          ...baseCreator,
+          bio: 'Building on Stellar',
+          acceptsXlm: true,
+          acceptsUsdc: true,
+          acceptsUsdt: false,
+        },
+      });
+
+      expect(screen.getByRole('heading', { name: 'Alice' })).toBeInTheDocument();
+      expect(screen.getByText('Building on Stellar')).toBeInTheDocument();
+      expect(container.querySelector('[aria-busy="true"]')).toBeNull();
+
+      const urls = fetchMock.mock.calls.map(([url]) => String(url));
+      expect(urls.some((url) => url.includes('/api/creators/'))).toBe(false);
+      expect(urls.some((url) => url.includes('/api/goals/alice'))).toBe(true);
+    });
+
+    it('still fetches active goals for the server-provided creator', async () => {
+      mockFetchSequence({
+        '/api/goals/alice': { items: [goal({ title: 'Studio gear', currentAmount: 250, targetAmount: 500 })] },
+      });
+
+      await renderProfile('alice', { initialCreator: baseCreator });
+
+      await waitFor(() => expect(screen.getByText('Studio gear')).toBeInTheDocument());
+      expect(screen.getByText('250 / 500 XLM (50%)')).toBeInTheDocument();
+    });
+
+    it('falls back to the client fetch when the server payload is for another username', async () => {
+      mockFetchSequence({
+        '/api/creators/alice': { ...baseCreator, displayName: 'Fresh Alice' },
+        '/api/goals/alice': { items: [] },
+      });
+
+      await renderProfile('alice', {
+        initialCreator: { ...baseCreator, username: 'bob', displayName: 'Wrong Bob' },
+      });
+
+      await waitFor(() => expect(screen.getByRole('heading', { name: 'Fresh Alice' })).toBeInTheDocument());
     });
   });
 

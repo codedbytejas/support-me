@@ -19,7 +19,7 @@ jobs:
     timeout-minutes: 5  # #731: node script only
     steps:
       - uses: actions/checkout@v4
-      - name: Compare shared contract IDs across frontend/.env.example and backend/.env.example
+      - name: Check shared contract IDs and backend env documentation
         run: node scripts/check-env-example-drift.js
 
   docs-index:

@@ -22,6 +22,7 @@ import {
 import { applyDonationToGoals } from "./goalService";
 import { notifyDonationConfirmation, notifyDonationReceived, notifyGoalsReached } from "./donationNotifications";
 import { isCurrencyAccepted, resolveTokenCurrency } from "../lib/stellarAssets";
+import { config } from "../config";
 
 // On-chain amounts are integer stroops (1 unit = 1e7 stroops); Donation.amount
 // is stored as a decimal in whole asset units, so divide before persisting.
@@ -29,9 +30,10 @@ const STROOPS_PER_UNIT = 1e7;
 
 const RPC_URL =
   process.env.SOROBAN_RPC_URL || "https://soroban-testnet.stellar.org";
-const DONATION_CONTRACT_ID = process.env.NEXT_PUBLIC_DONATION_CONTRACT_ID;
-const CREATOR_REGISTRY_CONTRACT_ID =
-  process.env.NEXT_PUBLIC_CREATOR_REGISTRY_CONTRACT_ID;
+// Use the same backend-scoped contract IDs as startup validation/executor;
+// config still falls back to the legacy NEXT_PUBLIC_-prefixed names (#302).
+const DONATION_CONTRACT_ID = config.donationContractId;
+const CREATOR_REGISTRY_CONTRACT_ID = config.creatorRegistryContractId;
 const POLL_INTERVAL_MS =
   Number(process.env.SOROBAN_EVENTS_POLL_INTERVAL_MS) || 5000;
 // How far back to look for events the first time the listener starts, so a
@@ -201,7 +203,7 @@ export class SorobanEventListener {
   start(): void {
     if (!DONATION_CONTRACT_ID) {
       console.warn(
-        "SorobanEventListener: NEXT_PUBLIC_DONATION_CONTRACT_ID is not set, skipping event polling.",
+        "SorobanEventListener: DONATION_CONTRACT_ID is not set, skipping event polling.",
       );
       return;
     }

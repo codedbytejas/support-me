@@ -1,12 +1,16 @@
 import type { Metadata } from 'next';
-import { cookies } from 'next/headers';
 import { notFound } from 'next/navigation';
 import CreatorProfileClient from './CreatorProfileClient';
 import { fetchCreatorSummary, type CreatorSummary } from './creator-summary';
-import { DEFAULT_LOCALE, LOCALE_COOKIE_NAME, isSupportedLocale, type Locale } from '@/lib/locale';
 import { profileUrl } from '@/lib/siteUrl';
 
 type ParamsPromise = Promise<{ username: string }>;
+
+// The profile route is statically generated/ISR (#700): no request-time APIs
+// (cookies, headers, searchParams) are read here, and a fresh profile is
+// regenerated at most every 60s while locale is restored on the client.
+export const dynamic = 'force-static';
+export const revalidate = 60;
 
 export async function generateMetadata({ params }: { params: ParamsPromise }): Promise<Metadata> {
   const { username } = await params;
@@ -61,30 +65,17 @@ export default async function CreatorProfilePage({ params }: { params: ParamsPro
   const { creator, status } = await fetchCreatorSummary(username);
   if (status === 'not-found') notFound();
 
-  const locale = await readLocaleCookie();
-
   return (
     <>
-      {locale !== DEFAULT_LOCALE && (
-        // app/layout.tsx renders <html lang="en">. Patch it while the HTML is
-        // still being parsed so the first paint already has the reader's
-        // language; CreatorProfileClient keeps it in sync after hydration.
-        <script dangerouslySetInnerHTML={{ __html: `document.documentElement.lang=${JSON.stringify(locale)};` }} />
-      )}
       {creator && (
         <script
           type="application/ld+json"
           dangerouslySetInnerHTML={{ __html: JSON.stringify(buildCreatorJsonLd(creator)) }}
         />
       )}
-      <CreatorProfileClient params={params} initialLocale={locale} />
+      <CreatorProfileClient params={params} initialCreator={creator ?? undefined} />
     </>
   );
-}
-
-async function readLocaleCookie(): Promise<Locale> {
-  const value = (await cookies()).get(LOCALE_COOKIE_NAME)?.value;
-  return isSupportedLocale(value) ? value : DEFAULT_LOCALE;
 }
 
 function buildCreatorJsonLd(creator: CreatorSummary) {
