@@ -7,7 +7,7 @@ import { ProtectedRoute } from '@/components/ProtectedRoute';
 import { Skeleton } from '@/components/Skeleton';
 import { useAuth } from '@/context/AuthContext';
 import { isAdminWallet } from '@/lib/admin';
-import { API_URL } from '@/lib/api';
+import { apiFetch, readApiError } from '@/lib/api';
 
 interface AuditEntry {
   id: number;
@@ -56,7 +56,9 @@ export default function AdminAuditPage() {
   const isAdmin = isAdminWallet(user?.walletAddress);
 
   useEffect(() => {
-    if (!isAdmin || !token) {
+    // Cookie auth keeps this working after a reload, when the in-memory token
+    // is null; only non-admins are skipped (#692).
+    if (!isAdmin) {
       setLoading(false);
       return;
     }
@@ -66,13 +68,14 @@ export default function AdminAuditPage() {
       setLoading(true);
       setError('');
       try {
-        const response = await fetch(
-          `${API_URL}/api/admin/audit-logs?page=${page}&limit=20`,
-          { headers: { Authorization: `Bearer ${token}` } }
-        );
+        const response = await apiFetch(`/api/admin/audit-logs?page=${page}&limit=20`, {
+          token,
+        });
+        if (response.status === 401) {
+          throw new Error('Your session has expired. Please sign in again.');
+        }
         if (!response.ok) {
-          const body = await response.json().catch(() => ({}));
-          throw new Error(body.error || 'Failed to load audit log');
+          throw new Error(await readApiError(response, 'Failed to load audit log'));
         }
         const body = (await response.json()) as AuditResponse;
         if (!cancelled) setData(body);
@@ -110,6 +113,26 @@ export default function AdminAuditPage() {
           <div className="card-brutal p-10 text-center max-w-md">
             <h1 className="text-2xl font-extrabold text-ink mb-2">Not authorized</h1>
             <p className="text-muted font-medium">This page is restricted to platform admins.</p>
+          </div>
+        </div>
+      </ProtectedRoute>
+    );
+  }
+
+  // Do not show "No admin actions recorded." when the request actually failed
+  // (for example a 401 after a reload) — that looked like a zeroed audit log.
+  if (error && !data) {
+    return (
+      <ProtectedRoute>
+        <div className="min-h-screen bg-background">
+          <AppNav />
+          <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-10">
+            <h1 className="text-4xl font-extrabold text-ink tracking-tight mb-8">
+              Admin audit log
+            </h1>
+            <div role="alert" className="card-brutal bg-brand-pink p-4 text-ink font-bold">
+              {error}
+            </div>
           </div>
         </div>
       </ProtectedRoute>

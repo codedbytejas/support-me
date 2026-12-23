@@ -10,7 +10,7 @@ import { Skeleton } from '@/components/Skeleton';
 import { notify } from '@/lib/notify';
 import { useNgnRate } from '@/lib/useNgnRate';
 import { usePrices } from '@/lib/usePrices';
-import { API_URL } from '@/lib/api';
+import { apiFetch, readApiError } from '@/lib/api';
 import { fundWithFriendbot } from '@/lib/contract';
 import {
   compareDecimals,
@@ -183,22 +183,15 @@ export default function WithdrawPage() {
       setError('You need a creator profile to withdraw. Create one in settings.');
       return;
     }
-    if (!token) {
-      setError('Not authenticated. Please sign in again.');
-      return;
-    }
-
     setStage('processing');
 
     const anchorTxId = `PL-${Date.now().toString(36).toUpperCase()}`;
 
     try {
-      const res = await fetch(`${API_URL}/api/withdrawals`, {
+      const res = await apiFetch('/api/withdrawals', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`,
-        },
+        token,
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           creatorUsername: creator.username,
           amountIn: n,
@@ -210,9 +203,11 @@ export default function WithdrawPage() {
         }),
       });
 
+      if (res.status === 401) {
+        throw new Error('Your session has expired. Please sign in again.');
+      }
       if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        throw new Error(body.error || `Server responded ${res.status}`);
+        throw new Error(await readApiError(res, `Server responded ${res.status}`));
       }
 
       const withdrawal = await res.json();
