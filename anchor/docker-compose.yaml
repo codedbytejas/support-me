@@ -49,7 +49,9 @@ services:
   # SEP-24 interactive flow reference UI (the KYC/amount form the popup opens).
   sep24-reference-ui:
     platform: linux/amd64
-    image: stellar/sep24-reference-ui
+    # Pinned to an immutable digest (corresponds to tag d97bc0d) so it doesn't
+    # float; Dependabot updates this digest when :latest is rebuilt.
+    image: stellar/sep24-reference-ui:latest@sha256:48682e3da348faf7dfc6ff1da9c528fb2bd5f139460b13276dff7471a7f61459
     # Host 3001 (container stays 3000): host 3000 is taken by the SupportMe
     # Next.js dev server, so both can run at once.
     ports:
