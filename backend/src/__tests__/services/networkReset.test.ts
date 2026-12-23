@@ -75,6 +75,37 @@ describe("network reset detection (#278)", () => {
     });
   });
 
+  it("skips the DB write when the checkpoint value is unchanged (#491)", async () => {
+    mockedCallRpc.mockResolvedValue({ sequence: 1000 });
+    mockedPrisma.networkCheckpoint.findUnique.mockResolvedValue({
+      key: LAST_SEEN_LEDGER_KEY,
+      value: "1000",
+    });
+
+    // First call writes (lastWrittenCheckpoint starts null).
+    await networkReset.check();
+    expect(mockedPrisma.networkCheckpoint.upsert).toHaveBeenCalledTimes(1);
+
+    // Second call with same sequence: no additional write.
+    mockedPrisma.networkCheckpoint.upsert.mockClear();
+    await networkReset.check();
+    expect(mockedPrisma.networkCheckpoint.upsert).not.toHaveBeenCalled();
+  });
+
+  it("accepts a pre-fetched latestLedger and skips the getLatestLedger RPC call (#491)", async () => {
+    mockedPrisma.networkCheckpoint.findUnique.mockResolvedValue({
+      key: LAST_SEEN_LEDGER_KEY,
+      value: "900",
+    });
+
+    const detected = await networkReset.check(1000);
+
+    expect(detected).toBe(false);
+    // callSorobanRpc must NOT have been called (latestLedger was supplied).
+    expect(mockedCallRpc).not.toHaveBeenCalled();
+    expect(networkReset.getState().status).toBe("ok");
+  });
+
   it("detects a reset when the latest ledger moves backwards past the checkpoint", async () => {
     mockedCallRpc.mockResolvedValue({ sequence: 500 });
     mockedPrisma.networkCheckpoint.findUnique.mockResolvedValue({
