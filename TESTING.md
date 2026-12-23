@@ -250,9 +250,9 @@ Notes:
 
 Dependabot (see [`.github/dependabot.yml`](.github/dependabot.yml)) opens
 weekly update pull requests for `frontend/`, `backend/`, the contracts Cargo
-workspace, and the GitHub Actions workflows themselves; minor/patch updates
-within each ecosystem are grouped into a single pull request rather than one
-per dependency. `npm audit --audit-level=high` currently reports pre-existing
+workspace, the GitHub Actions workflows, and `anchor/docker-compose.yaml`;
+minor/patch updates within each ecosystem are grouped into a single pull request
+rather than one per dependency. `npm audit --audit-level=high` currently reports pre-existing
 high/critical findings in both `frontend/` and `backend/`'s dependency trees
 (transitive dependencies, not anything this repository's own code depends on
 directly); that is why CI uses the diff-based Dependency Review Action above
