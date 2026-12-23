@@ -8,17 +8,12 @@ vi.mock('@/app/[username]/creator-summary', () => ({
 }));
 
 vi.mock('@/app/[username]/CreatorProfileClient', () => ({
-  default: ({ initialLocale }: { initialLocale?: string }) => (
-    <div data-testid="creator-profile-client" data-initial-locale={initialLocale} />
+  default: ({ initialCreator }: { initialCreator?: { username?: string } }) => (
+    <div
+      data-testid="creator-profile-client"
+      data-initial-creator={initialCreator?.username ?? ''}
+    />
   ),
-}));
-
-let localeCookie: string | undefined;
-vi.mock('next/headers', () => ({
-  cookies: async () => ({
-    get: (name: string) =>
-      name === 'supportme_locale' && localeCookie !== undefined ? { name, value: localeCookie } : undefined,
-  }),
 }));
 
 const mockFetchCreatorSummary = vi.mocked(fetchCreatorSummary);
@@ -31,7 +26,6 @@ function getJsonLd(container: HTMLElement) {
 describe('CreatorProfilePage JSON-LD', () => {
   beforeEach(() => {
     mockFetchCreatorSummary.mockReset();
-    localeCookie = undefined;
   });
 
   it('emits a ProfilePage/Person JSON-LD block with name, image, and description', async () => {
@@ -98,41 +92,52 @@ describe('CreatorProfilePage JSON-LD', () => {
   });
 });
 
-describe('CreatorProfilePage locale', () => {
+describe('CreatorProfilePage static rendering (#700/#701)', () => {
   beforeEach(() => {
-    mockFetchCreatorSummary.mockResolvedValue({ status: 'unavailable', creator: null });
-    localeCookie = undefined;
+    mockFetchCreatorSummary.mockReset();
   });
 
-  const renderPage = async () => {
-    const page = await CreatorProfilePage({ params: Promise.resolve({ username: 'alice' }) });
-    return render(page).container;
-  };
+  it('passes the server-fetched creator to the client so the profile can render immediately', async () => {
+    mockFetchCreatorSummary.mockResolvedValue({
+      status: 'found',
+      creator: {
+        username: 'alice',
+        displayName: 'Alice',
+        bio: 'Stellar creator',
+        avatarUrl: null,
+        donationGoal: null,
+        updatedAt: '2026-05-01T12:00:00.000Z',
+      },
+    });
 
-  const langScript = (container: HTMLElement) =>
-    Array.from(container.querySelectorAll('script:not([type])')).find((s) =>
+    const page = await CreatorProfilePage({ params: Promise.resolve({ username: 'alice' }) });
+    const { container } = render(page);
+
+    expect(container.querySelector('[data-testid="creator-profile-client"]')).toHaveAttribute(
+      'data-initial-creator',
+      'alice',
+    );
+  });
+
+  it('does not render an inline documentElement.lang patch script', async () => {
+    mockFetchCreatorSummary.mockResolvedValue({
+      status: 'found',
+      creator: {
+        username: 'alice',
+        displayName: 'Alice',
+        bio: null,
+        avatarUrl: null,
+        donationGoal: null,
+        updatedAt: '2026-05-01T12:00:00.000Z',
+      },
+    });
+
+    const page = await CreatorProfilePage({ params: Promise.resolve({ username: 'alice' }) });
+    const { container } = render(page);
+
+    const langPatch = Array.from(container.querySelectorAll('script:not([type])')).find((s) =>
       s.innerHTML.includes('documentElement.lang'),
     );
-
-  it('passes the cookie locale to the client and patches <html lang> before first paint', async () => {
-    localeCookie = 'es';
-    const container = await renderPage();
-
-    expect(container.querySelector('[data-testid="creator-profile-client"]')).toHaveAttribute(
-      'data-initial-locale',
-      'es',
-    );
-    expect(langScript(container)?.innerHTML).toBe('document.documentElement.lang="es";');
-  });
-
-  it.each([undefined, 'fr', '"><script>'])('falls back to English for cookie %j', async (value) => {
-    localeCookie = value;
-    const container = await renderPage();
-
-    expect(container.querySelector('[data-testid="creator-profile-client"]')).toHaveAttribute(
-      'data-initial-locale',
-      'en',
-    );
-    expect(langScript(container)).toBeUndefined();
+    expect(langPatch).toBeUndefined();
   });
 });

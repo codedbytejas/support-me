@@ -17,9 +17,8 @@ export { SUPPORTED_LOCALES, DEFAULT_LOCALE, isSupportedLocale, type Locale } fro
 // NOT use next-intl's routing/middleware integration (no `[locale]` segment,
 // no URL-based locale) — the rest of the app router tree is untouched. A
 // locale is instead picked client-side (localStorage, mirrored to a cookie
-// so the server can seed the first render, see app/[username]/page.tsx) and
-// messages are provided via `NextIntlClientProvider` scoped to whichever page
-// opts in, e.g. `app/[username]/CreatorProfileClient.tsx`.
+// as a fallback) and messages are provided via `NextIntlClientProvider`
+// scoped to whichever page opts in, e.g. `app/[username]/CreatorProfileClient.tsx`.
 
 export const LOCALE_LABELS: Record<Locale, string> = {
   en: 'English',
@@ -90,13 +89,12 @@ function subscribe(callback: () => void): () => void {
 
 /**
  * Tracks the active UI locale via `useSyncExternalStore` (same pattern as
- * `useOnlineStatus` above). The server snapshot is `initialLocale` — the
- * `supportme_locale` cookie read on the request, or DEFAULT_LOCALE — and it
- * is reused for the first client render, so hydration always agrees and a
- * returning Spanish reader gets Spanish on first paint. React then re-reads
- * the real localStorage/cookie value right after. `setLocale` persists the
- * choice and notifies subscribers so every instance of this hook on the page
- * (and, via the `storage` event, other tabs) updates too.
+ * `useOnlineStatus` above). The server snapshot defaults to English so the
+ * profile route can be statically generated/ISR (#700); after hydration React
+ * re-reads the persisted localStorage/cookie value and switches a returning
+ * Spanish reader to Spanish. `setLocale` persists the choice and notifies
+ * subscribers so every instance of this hook on the page (and, via the
+ * `storage` event, other tabs) updates too.
  */
 export function useLocalePreference(
   initialLocale: Locale = DEFAULT_LOCALE,
