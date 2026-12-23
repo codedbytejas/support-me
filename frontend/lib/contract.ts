@@ -5,6 +5,7 @@ import { reportRetry, withRetry } from "./retry";
 import { NETWORK_PASSPHRASE, SOROBAN_RPC_URL, STELLAR_NETWORK } from './stellarNetwork';
 
 const CONTRACT_ID = process.env.NEXT_PUBLIC_DONATION_CONTRACT_ID;
+const REGISTRY_CONTRACT_ID = process.env.NEXT_PUBLIC_CREATOR_REGISTRY_CONTRACT_ID?.trim();
 const FRIENDBOT_URL = 'https://friendbot.stellar.org';
 // Stellar's network targets a ~5s ledger close time; used only to translate
 // a subscription's charge interval into an approval expiration window.
@@ -127,27 +128,43 @@ const CONTRACT_ERROR_TABLES: Record<ContractErrorDomain, Record<number, string>>
 };
 
 /**
- * Parses raw error messages, simulation errors, or transaction errors for Soroban Error(Contract, #N)
- * and returns user-friendly messages for known contract error codes.
+ * Resolves Soroban contract errors using the emitting contract when diagnostics are available.
  */
 export function parseContractError(
   err: unknown,
   domain: ContractErrorDomain = "donation",
+  diagnostics: StellarSdk.xdr.DiagnosticEvent[] = [],
 ): string | null {
-  if (!err) return null;
   const error = err as { message?: string };
   const rawMsg =
-    typeof err === "string" ? err : error.message || JSON.stringify(err);
+    typeof err === "string" ? err : error?.message || (err ? JSON.stringify(err) : "");
 
-  // Match Error(Contract, #N) or Error(Contract, N) or Error(Wasm, ...)
   const match = rawMsg.match(/Error\(Contract,\s*#?([0-9]+)\)/i);
-  if (match) {
-    const code = parseInt(match[1], 10);
-    const table = CONTRACT_ERROR_TABLES[domain];
-    if (table[code]) {
-      return table[code];
-    }
+  let code = match ? Number(match[1]) : undefined;
+  let table: Record<number, string> | undefined = CONTRACT_ERROR_TABLES[domain];
+
+  // Soroban records the originating error before the calling contract propagates it.
+  for (const diagnostic of diagnostics) {
+    const event = diagnostic.event();
+    if (diagnostic.inSuccessfulContractCall() || event.type().name !== "diagnostic") continue;
+    const [topic, value] = event.body().v0().topics();
+    if (topic?.switch().name !== "scvSymbol" || topic.sym().toString() !== "error") continue;
+    if (value?.switch().name !== "scvError" || value.error().switch().name !== "sceContract") continue;
+
+    const contractId = event.contractId();
+    const eventCode = value.error().contractCode();
+    if (!contractId || (code !== undefined && code !== eventCode)) continue;
+
+    const source = StellarSdk.Address.fromScAddress(
+      StellarSdk.xdr.ScAddress.scAddressTypeContract(contractId),
+    ).toString();
+    code = eventCode;
+    table = source === REGISTRY_CONTRACT_ID ? REGISTRY_ERRORS
+      : source === CONTRACT_ID ? CONTRACT_ERROR_TABLES[domain === "charge" ? "charge" : "donation"]
+      : undefined;
+    break;
   }
+  if (code !== undefined && table?.[code]) return table[code];
 
   // Common pattern checks
   if (/insufficient balance/i.test(rawMsg)) {
@@ -301,13 +318,22 @@ async function callContract({
   onStatus?.("simulating");
 
   const errorDomain: ContractErrorDomain =
-    method === "charge_subscription" ? "charge" : "donation";
+    contractId === REGISTRY_CONTRACT_ID ? "registry"
+      : method === "charge_subscription" ? "charge"
+      : "donation";
 
   let prepared: StellarSdk.Transaction;
+  let simulationDiagnostics: StellarSdk.xdr.DiagnosticEvent[] | undefined;
   try {
-    prepared = await server.prepareTransaction(tx);
+    // The SDK's prepareTransaction throws only the text of a simulation error.
+    const simulation = await server.simulateTransaction(tx);
+    if (StellarSdk.rpc.Api.isSimulationError(simulation)) {
+      simulationDiagnostics = simulation.events;
+      throw new Error(simulation.error);
+    }
+    prepared = StellarSdk.rpc.assembleTransaction(tx, simulation).build();
   } catch (err) {
-    const parsed = parseContractError(err, errorDomain);
+    const parsed = parseContractError(err, errorDomain, simulationDiagnostics);
     const message = parsed
       ? parsed
         : /insufficient|underfunded/i.test((err as Error)?.message || "")
@@ -361,7 +387,8 @@ async function callContract({
   if (sendResponse.status === "ERROR") {
     throw new DonationError(
       "network",
-      "The network rejected the transaction.",
+      parseContractError(undefined, errorDomain, sendResponse.diagnosticEvents) ||
+        "The network rejected the transaction.",
       sendResponse,
     );
   }
@@ -401,7 +428,8 @@ async function callContract({
   }
 
   const parsedMsg =
-    parseContractError(getResponse, errorDomain) || "Transaction failed on the network.";
+    parseContractError(undefined, errorDomain, getResponse.diagnosticEventsXdr) ||
+    "Transaction failed on the network.";
   throw new DonationError("network", parsedMsg, getResponse);
 }
 
