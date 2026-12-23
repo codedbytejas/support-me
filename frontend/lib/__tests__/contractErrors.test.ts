@@ -1,10 +1,38 @@
-import { describe, it, expect } from "vitest";
+import { Account, Address, rpc, StrKey, xdr } from "@stellar/stellar-sdk";
+import { afterAll, afterEach, describe, it, expect, vi } from "vitest";
 import {
   parseContractError,
+  sendDonation,
   CHARGE_ERRORS,
   CONTRACT_ERRORS,
   REGISTRY_ERRORS,
 } from "../contract";
+
+const { donationId, registryId } = vi.hoisted(() => {
+  const donationId = "CAO2UABEB4A3EYFTWCMOSTFAUZ5FBSFRESQGWQHOLASZ3RHDCQHQG2LP";
+  const registryId = "CB6PH7KYI3UHAUNYIJVCV7CT6BOBROLSR4LSZB3WSGFOYOW6JFAF5NDU";
+  vi.stubEnv("NEXT_PUBLIC_DONATION_CONTRACT_ID", donationId);
+  vi.stubEnv("NEXT_PUBLIC_CREATOR_REGISTRY_CONTRACT_ID", registryId);
+  return { donationId, registryId };
+});
+
+afterEach(() => vi.restoreAllMocks());
+afterAll(() => vi.unstubAllEnvs());
+
+function contractErrorEvent(contractId: string, code: number) {
+  return new xdr.DiagnosticEvent({
+    inSuccessfulContractCall: false,
+    event: new xdr.ContractEvent({
+      ext: new xdr.ExtensionPoint(0),
+      contractId: new Address(contractId).toScAddress().contractId(),
+      type: xdr.ContractEventType.diagnostic(),
+      body: new xdr.ContractEventBody(0, new xdr.ContractEventV0({
+        topics: [xdr.ScVal.scvSymbol("error"), xdr.ScVal.scvError(xdr.ScError.sceContract(code))],
+        data: xdr.ScVal.scvVoid(),
+      })),
+    }),
+  });
+}
 
 describe("parseContractError", () => {
   it("parses Soroban Error(Contract, #N) patterns correctly for DonationError", () => {
@@ -79,15 +107,38 @@ describe("parseContractError", () => {
     );
   });
 
-  it("supports RegistryError lookup via the registry domain", () => {
-    expect(parseContractError("Error(Contract, #1)", "registry")).toBe(
-      REGISTRY_ERRORS[1],
-    );
-    expect(parseContractError("Error(Contract, #21)", "registry")).toBe(
-      REGISTRY_ERRORS[21],
-    );
-    expect(parseContractError("Error(Contract, #29)", "registry")).toBe(
-      REGISTRY_ERRORS[29],
+  it.each([
+    [18, "Username cannot be empty."],
+    [19, "Username exceeds maximum length."],
+    [20, "Username contains invalid characters."],
+    [21, "Username is already taken."],
+    [22, "This admin action is not supported by the registry contract."],
+    [23, "Admin proposal has been cancelled."],
+    [24, "Admin proposal has expired."],
+    [25, "Address is already an admin."],
+    [26, "Admin not found."],
+  ])("maps registry code %i to its username or proposal message", (code, message) => {
+    expect(parseContractError(`Error(Contract, #${code})`, "registry")).toBe(message);
+  });
+
+  it.each([
+    ["donation", CONTRACT_ERRORS, Array.from({ length: 34 }, (_, i) => i + 3).filter((code) => code !== 9)],
+    ["registry", REGISTRY_ERRORS, Array.from({ length: 31 }, (_, i) => i + 1)],
+  ] as const)("resolves every %s contract code", (domain, table, codes) => {
+    expect(Object.keys(table).map(Number)).toEqual(codes);
+    for (const code of codes) {
+      expect(parseContractError(`Error(Contract, #${code})`, domain)).toBe(table[code]);
+    }
+  });
+
+  it("uses the originating registry error before the donation contract propagates it", () => {
+    const donationError = contractErrorEvent(donationId, 21);
+    expect(parseContractError(undefined, "donation", [
+      contractErrorEvent(registryId, 21),
+      donationError,
+    ])).toBe("Username is already taken.");
+    expect(parseContractError(undefined, "donation", [donationError])).toBe(
+      "Admin has already approved this proposal.",
     );
   });
 
@@ -112,5 +163,31 @@ describe("parseContractError", () => {
     expect(
       parseContractError(new Error("unrecognized internal server fault")),
     ).toBeNull();
+  });
+});
+
+describe("sendDonation contract failures", () => {
+  it.each([
+    ["registry", registryId, 5, "Invalid amount."],
+    ["registry", registryId, 15, "Caller is not authorized to perform this action."],
+    ["donation", donationId, 5, "Contract is currently paused."],
+    ["donation", donationId, 15, "Invalid donation or subscription amount."],
+  ] as const)("maps %s error (%s, #%i) during simulation", async (_domain, contractId, code, message) => {
+    const donorAddress = StrKey.encodeEd25519PublicKey(Buffer.alloc(32, 1));
+    vi.spyOn(rpc.Server.prototype, "getAccount").mockResolvedValue(new Account(donorAddress, "0"));
+    vi.spyOn(rpc.Server.prototype, "simulateTransaction").mockResolvedValue({
+      _parsed: true,
+      id: "simulation",
+      latestLedger: 1,
+      error: `HostError: Error(Contract, #${code})`,
+      events: [contractErrorEvent(contractId, code)],
+    });
+
+    await expect(sendDonation({
+      donorAddress,
+      creatorAddress: StrKey.encodeEd25519PublicKey(Buffer.alloc(32, 2)),
+      amount: "1",
+      memo: "",
+    })).rejects.toMatchObject({ type: "simulation", message });
   });
 });

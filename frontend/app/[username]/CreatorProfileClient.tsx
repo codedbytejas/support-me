@@ -26,16 +26,17 @@ import { MIN_DONATION_AMOUNT } from '@/lib/donation';
 import { memoByteLength } from '@/lib/memo';
 import { getPlatform, isHttpUrl } from '@/lib/socials';
 import { explorerTxUrl, horizonServer } from '@/lib/stellarNetwork';
-import { API_URL } from '@/lib/api';
+import { apiFetch, createEventSource } from '@/lib/api';
 import { fetchWithRetry } from '@/lib/network';
 import { describeDonationFailure, type FlowFailure } from '@/lib/failures';
 import { useAuth } from '@/context/AuthContext';
 import { Skeleton } from '@/components/Skeleton';
 import { TipJarLoader } from '@/components/TipJarLoader';
 import { LanguageSwitcher } from '@/components/LanguageSwitcher';
-import { getMessages, useDocumentLang, useLocalePreference, type Locale } from '@/lib/i18n';
+import { getMessages, useDocumentLang, useLocalePreference } from '@/lib/i18n';
 import { profileUrl as buildProfileUrl } from '@/lib/siteUrl';
 import { THEME_LAYOUTS, normalizeTheme, themeStyle, type ProfileTheme } from '@/lib/theme';
+import type { CreatorSummary } from './creator-summary';
 
 
 
@@ -77,16 +78,35 @@ interface Goal {
   recurring: boolean;
 }
 
+/** Fills in defaults for older/partial payloads while preserving full API data. */
+function toCreator(summary: CreatorSummary): Creator {
+  return {
+    id: summary.id ?? 0,
+    username: summary.username,
+    walletAddress: summary.walletAddress ?? null,
+    displayName: summary.displayName,
+    bio: summary.bio,
+    avatarUrl: summary.avatarUrl,
+    socialLinks: summary.socialLinks ?? null,
+    acceptsXlm: summary.acceptsXlm ?? true,
+    acceptsUsdc: summary.acceptsUsdc ?? true,
+    acceptsUsdt: summary.acceptsUsdt ?? false,
+    donationGoal: summary.donationGoal,
+    presetAmounts: summary.presetAmounts ?? null,
+    theme: summary.theme ?? null,
+  };
+}
+
 export default function CreatorProfileClient({
   params,
-  initialLocale,
+  initialCreator,
 }: {
   params: Promise<{ username: string }>;
-  /** Locale from the `supportme_locale` cookie, read server-side by page.tsx. */
-  initialLocale?: Locale;
+  /** Server-fetched creator profile, so first paint needs no client fetch (#701). */
+  initialCreator?: CreatorSummary;
 }) {
   const { username } = use(params);
-  const [locale, setLocale] = useLocalePreference(initialLocale);
+  const [locale, setLocale] = useLocalePreference();
   useDocumentLang(locale);
 
   return (
@@ -94,7 +114,12 @@ export default function CreatorProfileClient({
       {/* lang on the translated region too, so it is correct on first paint
           even before useDocumentLang's effect updates <html lang>. */}
       <div lang={locale}>
-        <CreatorProfileView username={username} locale={locale} onLocaleChange={setLocale} />
+        <CreatorProfileView
+          username={username}
+          initialCreator={initialCreator}
+          locale={locale}
+          onLocaleChange={setLocale}
+        />
       </div>
     </NextIntlClientProvider>
   );
@@ -102,6 +127,7 @@ export default function CreatorProfileClient({
 
 interface CreatorProfileViewProps {
   username: string;
+  initialCreator?: CreatorSummary;
   locale: ReturnType<typeof useLocalePreference>[0];
   onLocaleChange: ReturnType<typeof useLocalePreference>[1];
 }
@@ -123,15 +149,19 @@ function FailureDescription({ failure }: { failure: FlowFailure }) {
   );
 }
 
-function CreatorProfileView({ username, locale, onLocaleChange }: CreatorProfileViewProps) {
+function CreatorProfileView({ username, initialCreator, locale, onLocaleChange }: CreatorProfileViewProps) {
   const t = useTranslations('donate');
   const tProfile = useTranslations('creatorProfile');
   const { token, loginWithWallet } = useAuth();
-  const [creator, setCreator] = useState<Creator | null>(null);
+  const matchingInitialCreator =
+    initialCreator && initialCreator.username.toLowerCase() === username.toLowerCase()
+      ? toCreator(initialCreator)
+      : null;
+  const [creator, setCreator] = useState<Creator | null>(matchingInitialCreator);
   const [goals, setGoals] = useState<Goal[]>([]);
   // 'paused' = the SSE stream dropped and the browser is retrying.
   const [liveStatus, setLiveStatus] = useState<'connecting' | 'live' | 'paused'>('connecting');
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!matchingInitialCreator);
   const [notFound, setNotFound] = useState(false);
   // A non-404 failure (5xx, 429, dropped connection): the profile may well
   // exist, so show a retryable error rather than "creator not found".
@@ -200,9 +230,7 @@ function CreatorProfileView({ username, locale, onLocaleChange }: CreatorProfile
   // every render.
   const fetchGoals = useCallback(async () => {
     try {
-      const res = await fetch(
-        `${API_URL}/api/goals/${encodeURIComponent(username)}?status=ACTIVE`
-      );
+      const res = await apiFetch(`/api/goals/${encodeURIComponent(username)}?status=ACTIVE`);
       if (!res.ok) return;
       const data = await res.json();
       setGoals(Array.isArray(data) ? data : data.items || []);
@@ -216,9 +244,7 @@ function CreatorProfileView({ username, locale, onLocaleChange }: CreatorProfile
     setNotFound(false);
     setLoadFailed(false);
     try {
-      const res = await fetchWithRetry(
-        `${API_URL}/api/creators/${encodeURIComponent(username)}`
-      );
+      const res = await fetchWithRetry(`/api/creators/${encodeURIComponent(username)}`);
       if (res.status === 404) {
         setNotFound(true);
         return;
@@ -240,8 +266,22 @@ function CreatorProfileView({ username, locale, onLocaleChange }: CreatorProfile
   }, [username, fetchGoals]);
 
   useEffect(() => {
-    fetchCreator();
-  }, [fetchCreator]);
+    const nextInitial =
+      initialCreator && initialCreator.username.toLowerCase() === username.toLowerCase()
+        ? toCreator(initialCreator)
+        : null;
+    if (nextInitial) {
+      // The server already fetched the profile (#701): use it directly and
+      // only refresh live goal progress on the client.
+      setCreator(nextInitial);
+      setLoading(false);
+      setNotFound(false);
+      setLoadFailed(false);
+      void fetchGoals();
+      return;
+    }
+    void fetchCreator();
+  }, [username, initialCreator, fetchCreator, fetchGoals]);
 
   // Default the selected asset to the first one the creator accepts, once the
   // profile loads.
@@ -280,7 +320,7 @@ function CreatorProfileView({ username, locale, onLocaleChange }: CreatorProfile
     const open = () => {
       if (source) return;
       setLiveStatus('connecting');
-      const next = new EventSource(`${API_URL}/api/events`);
+      const next = createEventSource('/api/events');
       next.onopen = () => {
         setLiveStatus('live');
         if (needsBackfill) {
@@ -488,7 +528,7 @@ function CreatorProfileView({ username, locale, onLocaleChange }: CreatorProfile
 
       // Record the donation, tagging it with the asset that was sent so the
       // dashboard can split XLM vs USDC volume.
-      const recordRes = await fetch(`${API_URL}/api/donations`, {
+      const recordRes = await apiFetch('/api/donations', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Idempotency-Key': hash },
         body: JSON.stringify({
@@ -608,9 +648,10 @@ function CreatorProfileView({ username, locale, onLocaleChange }: CreatorProfile
         onStatus: setTxStatus,
       });
 
-      const recordRes = await fetch(`${API_URL}/api/subscriptions`, {
+      const recordRes = await apiFetch('/api/subscriptions', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+        token: authToken,
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           creatorUsername: creator.username,
           supporterAddress: address,

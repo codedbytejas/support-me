@@ -1,0 +1,15 @@
+title = "SupportMe Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "stellar-secret-seed"
+description = "Detected a Stellar secret key seed (S...)"
+regex = '''\bS[A-Z2-7]{55}\b'''
+
+[[allowlists]]
+description = "Allow documented non-secret example placeholders"
+regexes = [
+  '''your-secret-key-here-change-in-production''',
+]

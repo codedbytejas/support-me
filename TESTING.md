@@ -220,6 +220,7 @@ local commands mirror each job:
 | `e2e` | Playwright Chromium suite against the Next.js app | `npx playwright install --with-deps chromium && npm run test:e2e` in `frontend/` |
 | `dependency-review` | Pull requests only: flags new high-severity (or above) vulnerable dependency changes | GitHub's [Dependency Review Action](https://github.com/actions/dependency-review-action) — no local equivalent |
 | `type-drift` | Contract event structs in Rust match `docs/architecture/contract-events.md` and their off-chain mirrors; contract error enums match `frontend/lib/contract.ts` | `make check-drift` (runs `node scripts/check-contract-types.mjs` and `node scripts/check-contract-error-drift.mjs`) |
+| `secret-scan` | Scans commits introduced by pull requests and pushes to `main` with [Gitleaks](.gitleaks.toml) and uploads SARIF results on repository branches | `gitleaks git --config .gitleaks.toml --redact --exit-code 1` |
 | `test-all` | Aggregate gate: passes when every job above succeeded or was skipped | No local command |
 
 Notes:
@@ -243,12 +244,15 @@ Notes:
   drift, seeding and integration tests; see [Backend](#backend).
 - **Frontend** installs npm 11 before `npm ci` and runs `npm run check:i18n`
   before linting, testing and building.
+- **CodeQL:** [`.github/workflows/codeql.yml`](.github/workflows/codeql.yml)
+  runs static analysis for `javascript-typescript` and `rust` on pull requests,
+  pushes to `main`, and a weekly schedule.
 
 Dependabot (see [`.github/dependabot.yml`](.github/dependabot.yml)) opens
 weekly update pull requests for `frontend/`, `backend/`, the contracts Cargo
-workspace, and the GitHub Actions workflows themselves; minor/patch updates
-within each ecosystem are grouped into a single pull request rather than one
-per dependency. `npm audit --audit-level=high` currently reports pre-existing
+workspace, the GitHub Actions workflows, and `anchor/docker-compose.yaml`;
+minor/patch updates within each ecosystem are grouped into a single pull request
+rather than one per dependency. `npm audit --audit-level=high` currently reports pre-existing
 high/critical findings in both `frontend/` and `backend/`'s dependency trees
 (transitive dependencies, not anything this repository's own code depends on
 directly); that is why CI uses the diff-based Dependency Review Action above

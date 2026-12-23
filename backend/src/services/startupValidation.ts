@@ -118,7 +118,7 @@ export async function validateStellarSetup(
   // 2. Each configured contract must exist on the network the RPC serves.
   const contractExists = probes.contractExists ?? contractInstanceExists;
   for (const [label, contractId] of [
-    ["NEXT_PUBLIC_DONATION_CONTRACT_ID", donationContractId],
+    ["DONATION_CONTRACT_ID", donationContractId],
     ["NEXT_PUBLIC_CREATOR_REGISTRY_CONTRACT_ID", creatorRegistryContractId],
   ] as const) {
     if (!contractId) continue;

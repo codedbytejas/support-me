@@ -22,6 +22,7 @@ import {
 import { applyDonationToGoals } from "./goalService";
 import { notifyDonationConfirmation, notifyDonationReceived, notifyGoalsReached } from "./donationNotifications";
 import { isCurrencyAccepted, resolveTokenCurrency } from "../lib/stellarAssets";
+import { config } from "../config";
 
 // On-chain amounts are integer stroops (1 unit = 1e7 stroops); Donation.amount
 // is stored as a decimal in whole asset units, so divide before persisting.
@@ -29,9 +30,10 @@ const STROOPS_PER_UNIT = 1e7;
 
 const RPC_URL =
   process.env.SOROBAN_RPC_URL || "https://soroban-testnet.stellar.org";
-const DONATION_CONTRACT_ID = process.env.NEXT_PUBLIC_DONATION_CONTRACT_ID;
-const CREATOR_REGISTRY_CONTRACT_ID =
-  process.env.NEXT_PUBLIC_CREATOR_REGISTRY_CONTRACT_ID;
+// Use the same backend-scoped contract IDs as startup validation/executor;
+// config still falls back to the legacy NEXT_PUBLIC_-prefixed names (#302).
+const DONATION_CONTRACT_ID = config.donationContractId;
+const CREATOR_REGISTRY_CONTRACT_ID = config.creatorRegistryContractId;
 const POLL_INTERVAL_MS =
   Number(process.env.SOROBAN_EVENTS_POLL_INTERVAL_MS) || 5000;
 // How far back to look for events the first time the listener starts, so a
@@ -43,6 +45,12 @@ const LOOKBACK_LEDGERS = Number(process.env.SOROBAN_EVENTS_LOOKBACK_LEDGERS) || 
 // backlog (e.g. after a restart, or a retention-window recovery) drain in
 // one poll instead of trickling in one page every POLL_INTERVAL_MS (#268).
 const EVENTS_PAGE_LIMIT = 50;
+// How many poll ticks between network-reset checks (#491). At the default 5 s
+// poll interval, 12 ticks ≈ 60 s — reset detection still triggers within one
+// minute, while the two RPC calls and DB read/write the check requires are no
+// longer on every tick.
+const RESET_CHECK_EVERY_N_POLLS =
+  Number(process.env.SOROBAN_RESET_CHECK_INTERVAL_POLLS) || 12;
 
 /**
  * Recognizes a Postgres CHECK violation across the ways Prisma exposes it:
@@ -184,11 +192,18 @@ export class SorobanEventListener {
   private cursor: string | null | undefined = undefined;
   private timer: ReturnType<typeof setInterval> | null = null;
   private polling = false;
+  /**
+   * Count of poll ticks since the last network-reset check (#491).
+   * The reset check runs every RESET_CHECK_EVERY_N_POLLS ticks (~60 s at the
+   * default 5 s poll interval) instead of on every tick, reducing steady-state
+   * RPC and DB load from the check to near zero.
+   */
+  private pollsSinceResetCheck = 0;
 
   start(): void {
     if (!DONATION_CONTRACT_ID) {
       console.warn(
-        "SorobanEventListener: NEXT_PUBLIC_DONATION_CONTRACT_ID is not set, skipping event polling.",
+        "SorobanEventListener: DONATION_CONTRACT_ID is not set, skipping event polling.",
       );
       return;
     }
@@ -676,14 +691,15 @@ export class SorobanEventListener {
    * resync). Separate from the cursor-based call below because this one
    * always derives a fresh `startLedger` and never supplies a cursor.
    */
-  private async pollFromLookback(): Promise<{ events: RawEvent[] }> {
+  private async pollFromLookback(): Promise<{ events: RawEvent[]; latestLedger: number }> {
     const { sequence: latestLedger } = await rpcCall<{ sequence: number }>(
       "getLatestLedger",
       {}
     );
     const params = this.buildEventsParams();
     params.startLedger = Math.max(latestLedger - LOOKBACK_LEDGERS, 1);
-    return rpcCall<{ events: RawEvent[] }>("getEvents", params);
+    const result = await rpcCall<{ events: RawEvent[] }>("getEvents", params);
+    return { ...result, latestLedger };
   }
 
   /**
@@ -712,7 +728,7 @@ export class SorobanEventListener {
     return rpcCall<{ events: RawEvent[] }>("getEvents", params);
   }
 
-  private async fetchNextPage(): Promise<{ events: RawEvent[] }> {
+  private async fetchNextPage(): Promise<{ events: RawEvent[]; latestLedger?: number }> {
     if (this.cursor) {
       const params = this.buildEventsParams();
       (params.pagination as Record<string, unknown>).cursor = this.cursor;
@@ -734,10 +750,42 @@ export class SorobanEventListener {
     if (networkReset.getState().status === "reset_detected") return;
     this.polling = true;
     try {
-      // Run detection on the poll cadence as well: the executor only ticks
-      // once a minute, so this is what makes a reset visible "within one poll
-      // interval". check() is cheap and short-circuits once detected.
-      if (await networkReset.check()) return;
+      // #491: Run reset detection every RESET_CHECK_EVERY_N_POLLS ticks
+      // (~60 s at the default 5 s interval) rather than on every tick, so
+      // the check's two RPC calls and DB read/write are not steady-state load.
+      // Reset detection still triggers within the new interval.
+      this.pollsSinceResetCheck++;
+      if (this.pollsSinceResetCheck >= RESET_CHECK_EVERY_N_POLLS) {
+        this.pollsSinceResetCheck = 0;
+        // Resume from the DB-persisted cursor (#268): `undefined` means this
+        // process has not loaded it yet (fresh start or restart); `null` means
+        // it was loaded and there genuinely is none, so the lookback below is
+        // the correct fallback rather than a sign something went missing.
+        if (this.cursor === undefined) {
+          this.cursor = await this.loadStoredCursor();
+          eventListenerHealth.setCursor(this.cursor);
+        }
+        // When the cursor is absent we are about to call pollFromLookback()
+        // anyway which fetches getLatestLedger; reuse that sequence to avoid a
+        // second RPC call (#491).
+        let knownLedger: number | undefined;
+        if (!this.cursor) {
+          const result = await this.pollFromLookback();
+          for (const evt of result.events) {
+            await this.processEvent(evt);
+          }
+          if (result.events.length > 0) {
+            this.cursor = result.events[result.events.length - 1].id;
+            await this.saveCursor(this.cursor);
+          }
+          knownLedger = result.latestLedger;
+          if (await networkReset.check(knownLedger)) return;
+          // Events already drained for this tick; skip the loop below.
+          this.polling = false;
+          return;
+        }
+        if (await networkReset.check()) return;
+      }
 
       // Resume from the DB-persisted cursor (#268): `undefined` means this
       // process has not loaded it yet (fresh start or restart); `null` means

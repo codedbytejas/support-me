@@ -6,6 +6,11 @@ updates:
     directory: "/frontend"
     schedule:
       interval: "weekly"
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+    commit-message:
+      prefix: "Frontend"
     groups:
       minor-and-patch:
         update-types:
@@ -17,6 +22,11 @@ updates:
     directory: "/backend"
     schedule:
       interval: "weekly"
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+    commit-message:
+      prefix: "Backend"
     groups:
       minor-and-patch:
         update-types:
@@ -29,6 +39,11 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+    commit-message:
+      prefix: "Contract"
     groups:
       minor-and-patch:
         update-types:
@@ -40,6 +55,28 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+    commit-message:
+      prefix: "CI"
+    groups:
+      minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+
+  # Local test anchor Docker Compose images under anchor/. Uses the
+  # `docker-compose` ecosystem (not `docker`, which only scans Dockerfiles).
+  - package-ecosystem: "docker-compose"
+    directory: "/anchor"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+    commit-message:
+      prefix: "General/devops"
     groups:
       minor-and-patch:
         update-types:
